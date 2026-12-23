@@ -263,7 +263,7 @@ bool RTL8111::setupRxResources()
     rxBufArray = (rtlRxBufferInfo *)rxBufArrayMem;
 
     /* Create receiver descriptor array. */
-    rxBufDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, (kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous | kIOMapInhibitCache), kRxDescSize, 0xFFFFFFFFFFFFFF00ULL);
+    rxBufDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, (kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous | kIOMapInhibitCache), kRxRingAllocSize, 0xFFFFFFFFFFFFFF00ULL);
     
     if (!rxBufDesc) {
         IOLog("Couldn't alloc rxBufDesc.\n");
@@ -294,8 +294,13 @@ bool RTL8111::setupRxResources()
     /* And the rx ring's physical address too. */
     rxPhyAddr = seg.fIOVMAddr;
     
+    if (seg.fLength < kRxRingAllocSize) {
+        IOLog("Rx ring isn't contiguous.\n");
+        goto error_rx_buf;
+    }
+    
     /* Initialize rxDescArray. */
-    bzero(rxDescArray, kRxDescSize);
+    bzero(rxDescArray, kRxRingAllocSize);
     rxDescArray[kRxLastDesc].cmd.opts1 = OSSwapHostToLittleInt32(RingEnd);
 
     for (i = 0; i < kNumRxDesc; i++) {
@@ -390,7 +395,7 @@ bool RTL8111::setupTxResources()
     txMbufArray = (mbuf_t *)txBufArrayMem;
     
     /* Create transmitter descriptor array. */
-    txBufDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, (kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous | kIOMapInhibitCache), kTxDescSize, 0xFFFFFFFFFFFFFF00ULL);
+    txBufDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, (kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous | kIOMapInhibitCache), kTxRingAllocSize, 0xFFFFFFFFFFFFFF00ULL);
                 
     if (!txBufDesc) {
         IOLog("Couldn't alloc txBufDesc.\n");
@@ -421,8 +426,13 @@ bool RTL8111::setupTxResources()
     /* Now get tx ring's physical address. */
     txPhyAddr = seg.fIOVMAddr;
     
+    if (seg.fLength < kTxRingAllocSize) {
+        IOLog("Tx ring isn't contiguous.\n");
+        goto error_segm;
+    }
+    
     /* Initialize txDescArray. */
-    bzero(txDescArray, kTxDescSize);
+    bzero(txDescArray, kTxRingAllocSize);
     txDescArray[kTxLastDesc].cmd.opts1 = OSSwapHostToLittleInt32(RingEnd);
     
     for (i = 0; i < kNumTxDesc; i++) {

@@ -123,6 +123,14 @@ typedef struct RtlStatData {
 #define kRxDescMask    (kNumRxDesc - 1)
 #define kTxDescSize    (kNumTxDesc * sizeof(union RtlDmaDesc))
 #define kRxDescSize    (kNumRxDesc * sizeof(union RtlDmaDesc))
+/*
+ * The NIC fetches several descriptors at once and might read beyond the end of a
+ * ring before it evaluates RingEnd. With AppleVTD such an access hits an unmapped
+ * page and stalls the NIC's DMA engine. Keep a zeroed page mapped after each ring.
+ */
+#define kRingGuardSize  PAGE_SIZE
+#define kTxRingAllocSize    (kTxDescSize + kRingGuardSize)
+#define kRxRingAllocSize    (kRxDescSize + kRingGuardSize)
 #define kRxBufArraySize (kNumRxDesc * sizeof(rtlRxBufferInfo))
 #define kTxBufArraySize (kNumTxDesc * sizeof(mbuf_t))
 

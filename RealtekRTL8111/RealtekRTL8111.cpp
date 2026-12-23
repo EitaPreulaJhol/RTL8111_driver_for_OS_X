@@ -374,6 +374,7 @@ IOReturn RTL8111::enable(IONetworkInterface *netif)
         goto done;
     }
     pciDevice->open(this);
+    clearPciErrors();
     
     selectedMedium = getSelectedMedium();
     
@@ -465,7 +466,11 @@ IOReturn RTL8111::outputStart(IONetworkInterface *interface, IOOptionBits option
         DebugLog("Interface down. Dropping packets.\n");
         goto done;
     }
-    while ((txNumFreeDesc > (kMaxSegs + 3)) && (interface->dequeueOutputPackets(1, &m, NULL, NULL, NULL) == kIOReturnSuccess)) {
+    /*
+     * With AppleVTD every packet needs an IOMemoryDescriptor too. Leave the packets
+     * in the queue when we are running out of them. txInterrupt() will wake us up.
+     */
+    while ((txNumFreeDesc > (kMaxSegs + 3)) && txMapAvailable() && (interface->dequeueOutputPackets(1, &m, NULL, NULL, NULL) == kIOReturnSuccess)) {
         cmd = 0;
         opts2 = 0;
 
@@ -502,7 +507,6 @@ IOReturn RTL8111::outputStart(IONetworkInterface *interface, IOOptionBits option
             mbuf_freem_list(m);
             continue;
         }
-        OSAddAtomic(-numSegs, &txNumFreeDesc);
         index = txNextDescIndex;
         txNextDescIndex = (txNextDescIndex + numSegs) & kTxDescMask;
         firstDesc = &txDescArray[index];
@@ -533,12 +537,22 @@ IOReturn RTL8111::outputStart(IONetworkInterface *interface, IOOptionBits option
             //DebugLog("opts1=0x%x, opts2=0x%x, addr=0x%llx, len=0x%llx\n", opts1, opts2, txSegments[i].location, txSegments[i].length);
             ++index &= kTxDescMask;
         }
+        /* Make sure that the descriptors are complete before the NIC gets ownership. */
+        wmb();
         firstDesc->cmd.opts1 |= DescOwn;
+        wmb();
+
+        /*
+         * This method isn't synchronized with the workloop. Publish the descriptors after
+         * DescOwn has been set, otherwise txInterrupt() might see them without DescOwn,
+         * assume that they have been completed and unmap a packet which is still to be sent.
+         */
+        OSAddAtomic(-numSegs, &txNumFreeDesc);
     }
     /* Set the polling bit. */
     WriteReg8(TxPoll, NPQ);
 
-    result = (txNumFreeDesc > (kMaxSegs + 3)) ? kIOReturnSuccess : kIOReturnNoResources;
+    result = ((txNumFreeDesc > (kMaxSegs + 3)) && txMapAvailable()) ? kIOReturnSuccess : kIOReturnNoResources;
     
 done:
     //DebugLog("outputStart() <===\n");
@@ -1038,6 +1052,8 @@ void RTL8111::pciErrorInterrupt()
     pciDevice->configWrite16(kIOPCIConfigCommand, cmdReg);
     pciDevice->configWrite16(kIOPCIConfigStatus, statusReg);
     
+    publishTxStallInfo("LastPciError");
+
     /* Reset the NIC in order to resume operation. */
     restartRTL8111();
 }
@@ -1074,10 +1090,16 @@ void RTL8111::txInterrupt()
 
         m = txMbufArray[txDirtyDescIndex];
         
-        if (useAppleVTD && m)
-            txUnmapPacket();
-
-        txNext2FreeMbuf = m;
+        /*
+         * With AppleVTD the packet must stay mapped too, because the NIC might still
+         * access it. An access to an unmapped address stalls the NIC's DMA engine.
+         */
+        if (useAppleVTD) {
+            if (m)
+                txDeferUnmap(m);
+        } else {
+            txNext2FreeMbuf = m;
+        }
         txMbufArray[txDirtyDescIndex] = NULL;
         txDescDoneCount++;
         OSIncrementAtomic(&txNumFreeDesc);
@@ -1386,6 +1408,7 @@ bool RTL8111::checkForDeadlock()
             }
 #endif
             IOLog("Tx stalled? Resetting chipset. ISR=0x%x, IMR=0x%x.\n", ReadReg16(IntrStatus), ReadReg16(IntrMask));
+            publishTxStallInfo("LastTxStall");
             etherStats->dot3TxExtraEntry.resets++;
             restartRTL8111();
             deadlock = true;
@@ -1717,6 +1740,10 @@ void RTL8111::timerActionRTL8111C(IOTimerEventSource *timer)
     updateStatitics();
     timerSource->setTimeoutMS(kTimeoutMS);
     
+    /* Unmap the remaining packets after the transmitter has been idle for a whole period. */
+    if (useAppleVTD && (txDescDoneCount == txDescDoneLast) && (txNumFreeDesc == kNumTxDesc))
+        txFlushUnmap();
+
     /* We can savely free the mbuf here because the timer action gets called
      * synchronized to the workloop.
      */

@@ -139,6 +139,11 @@ typedef struct RtlStatData {
 #define kTxMemDescMask      (kNumTxMemDesc - 1)
 #define kNumTxRanges        (kNumTxDesc + kMaxSegs)
 #define kTxRangeMask        kTxDescMask
+/*
+ * Number of completed tx packets which are kept mapped, see comment of txInterrupt().
+ */
+#define kTxUnmapDelay       32
+
 #define kTxMapMemSize       sizeof(struct rtlTxMapInfo)
 
 /* Numbers of IOMemoryDescriptors and batch size for rx */
@@ -235,7 +240,10 @@ typedef struct rtlTxMapInfo {
     UInt16 txNextMem2Use;
     UInt16 txNextMem2Free;
     SInt16 txNumFreeMem;
+    UInt16 txNumDone;       /* Completed packets waiting to be unmapped. */
+    UInt32 txNumMapFull;    /* Number of times we ran out of tx memory descriptors. */
     IOMemoryDescriptor *txMemIO[kNumTxMemDesc];
+    mbuf_t txMemMbuf[kNumTxMemDesc];
     IOAddressRange txMemRange[kNumTxRanges];
     IOAddressRange txSCRange[kMaxSegs];
 } rtlTxMapInfo;
@@ -345,6 +353,12 @@ private:
     
     UInt32 txMapPacket(mbuf_t packet, IOPhysicalSegment *vector, UInt32 maxSegs);
     void txUnmapPacket();
+    bool txMapAvailable();
+    void txDeferUnmap(mbuf_t m);
+    void txFlushUnmap();
+    void txResetMap();
+    void publishTxStallInfo(const char *key);
+    void clearPciErrors();
 
     void interruptOccurredPoll(OSObject *client, IOInterruptEventSource *src, int count);
     void interruptOccurredVTD(OSObject *client, IOInterruptEventSource *src, int count);

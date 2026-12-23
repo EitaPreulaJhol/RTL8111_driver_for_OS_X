@@ -198,6 +198,68 @@ done:
 #pragma mark --- tx methods for AppleVTD support ---
 
 /*
+ * Check if there is an IOMemoryDescriptor left to map another tx packet.
+ */
+bool RTL8111::txMapAvailable()
+{
+    if (!useAppleVTD || (txMapInfo->txNumFreeMem > 1))
+        return true;
+
+    txMapInfo->txNumMapFull++;
+    return false;
+}
+
+/*
+ * Clear latched PCI error bits (they are all RW1C), so that the values published
+ * by publishTxStallInfo() belong to the current problem.
+ */
+void RTL8111::clearPciErrors()
+{
+    IOByteCount aer = 0;
+    UInt8 cap = 0;
+
+    pciDevice->configWrite16(kIOPCIConfigStatus, 0xf900);
+
+    if (pciDevice->findPCICapability(kIOPCIPCIExpressCapability, &cap) && cap)
+        pciDevice->configWrite16(cap + 0x0a, 0x000f);
+
+    if (pciDevice->extendedFindPCICapability(kIOPCIExpressErrorReportingCapability, &aer) && aer)
+        pciDevice->configWrite32(aer + 0x04, 0xffffffff);
+}
+
+/*
+ * Save the transmitter's state in the registry because kernel log messages
+ * might get lost.
+ */
+void RTL8111::publishTxStallInfo(const char *key)
+{
+    char info[384];
+    IOByteCount aer = 0;
+    UInt32 dirty = txDirtyDescIndex;
+    UInt32 aerStatus = 0;
+    UInt16 devStatus = 0;
+    UInt16 pciStatus = pciDevice->configRead16(kIOPCIConfigStatus);
+    UInt8 cap = 0;
+
+    if (pciDevice->findPCICapability(kIOPCIPCIExpressCapability, &cap) && cap)
+        devStatus = pciDevice->configRead16(cap + 0x0a);
+
+    if (pciDevice->extendedFindPCICapability(kIOPCIExpressErrorReportingCapability, &aer) && aer)
+        aerStatus = pciDevice->configRead32(aer + 0x04);
+
+    snprintf(info, sizeof(info), "pciStatus=0x%x devStatus=0x%x aer=0x%x ISR=0x%x free=%d dirty=%u next=%u opts1=0x%x addr=0x%llx freeMem=%d memUse=%u memFree=%u done=%u mapFull=%u",
+             pciStatus, devStatus, (unsigned int)aerStatus,
+             ReadReg16(IntrStatus), (int)txNumFreeDesc, (unsigned int)dirty, (unsigned int)txNextDescIndex,
+             (unsigned int)OSSwapLittleToHostInt32(txDescArray[dirty].cmd.opts1),
+             (unsigned long long)OSSwapLittleToHostInt64(txDescArray[dirty].cmd.addr),
+             useAppleVTD ? txMapInfo->txNumFreeMem : 0, useAppleVTD ? txMapInfo->txNextMem2Use : 0,
+             useAppleVTD ? txMapInfo->txNextMem2Free : 0, useAppleVTD ? txMapInfo->txNumDone : 0,
+             useAppleVTD ? (unsigned int)txMapInfo->txNumMapFull : 0);
+    setProperty(key, info);
+    clearPciErrors();
+}
+
+/*
  * Map a tx packet for read DMA access by the NIC.
  * The packet is split up into physical contiguous segments
  * and an IOMemoryDescriptor is used to map all segments for
@@ -276,7 +338,7 @@ map:
             if (md) {
                 result = md->initWithOptions(dstRange, segIndex, 0, kernel_task, (kIOMemoryTypeVirtual | kIODirectionOut | kIOMemoryAsReference), mapper);
             } else {
-                md = IOMemoryDescriptor::withAddressRanges(dstRange, segIndex, (kIOMemoryTypeVirtual | kIODirectionOut | kIOMemoryAsReference), kernel_task);
+                md = IOMemoryDescriptor::withOptions(dstRange, segIndex, 0, kernel_task, (kIOMemoryTypeVirtual | kIODirectionOut | kIOMemoryAsReference), mapper);
                 
                 if (!md) {
                     DebugLog("Couldn't alloc IOMemoryDescriptor for tx packet.");
@@ -306,6 +368,9 @@ map:
                 //DebugLog("Phy. Segment %u addr: %llx, len: %llu\n", i, vector[i].location, vector[i].length);
                 offset += PAGE_SIZE;
             }
+        } else {
+            /* Never return segments without valid addresses. */
+            segIndex = 0;
         }
     }
     
@@ -321,18 +386,79 @@ error_map:
 }
 
 /*
- * Unmap a tx packet. Complete the IOMemoryDecriptor and free it
- * for reuse.
+ * Unmap the oldest completed tx packet and free it. Complete the
+ * IOMemoryDecriptor and release it for reuse.
  */
 void RTL8111::txUnmapPacket()
 {
-    IOMemoryDescriptor *md = txMapInfo->txMemIO[txMapInfo->txNextMem2Free];
+    UInt16 index = txMapInfo->txNextMem2Free;
+    IOMemoryDescriptor *md = txMapInfo->txMemIO[index];
+    mbuf_t m = txMapInfo->txMemMbuf[index];
     
     md->complete();
     md->setTag(kIOMemoryInactive);
     
+    txMapInfo->txMemMbuf[index] = NULL;
+    txMapInfo->txNumDone--;
+    freePacket(m, kDelayFree);
+
     ++(txMapInfo->txNextMem2Free) &= kTxMemDescMask;
     OSAddAtomic16(1, &txMapInfo->txNumFreeMem);
+}
+
+/*
+ * Add a completed packet to the list of packets to unmap and unmap
+ * the oldest one when there are more than kTxUnmapDelay of them.
+ * Packets complete in the same order as they have been mapped.
+ */
+void RTL8111::txDeferUnmap(mbuf_t m)
+{
+    UInt16 index = (txMapInfo->txNextMem2Free + txMapInfo->txNumDone) & kTxMemDescMask;
+
+    txMapInfo->txMemMbuf[index] = m;
+    txMapInfo->txNumDone++;
+
+    if (txMapInfo->txNumDone > kTxUnmapDelay)
+        txUnmapPacket();
+}
+
+/*
+ * Unmap all completed packets.
+ */
+void RTL8111::txFlushUnmap()
+{
+    if (!txMapInfo->txNumDone)
+        return;
+
+    while (txMapInfo->txNumDone)
+        txUnmapPacket();
+
+    releaseFreePackets();
+}
+
+/*
+ * Unmap everything and free completed packets. The NIC must have been stopped.
+ */
+void RTL8111::txResetMap()
+{
+    IOMemoryDescriptor *md;
+    UInt32 i;
+
+    for (i = 0; i < kNumTxMemDesc; i++) {
+        md = txMapInfo->txMemIO[i];
+
+        if (md && (md->getTag() == kIOMemoryActive)) {
+            md->complete();
+            md->setTag(kIOMemoryInactive);
+        }
+        if (txMapInfo->txMemMbuf[i]) {
+            mbuf_freem_list(txMapInfo->txMemMbuf[i]);
+            txMapInfo->txMemMbuf[i] = NULL;
+        }
+    }
+    txMapInfo->txNextMem2Use = txMapInfo->txNextMem2Free = 0;
+    txMapInfo->txNumDone = 0;
+    txMapInfo->txNumFreeMem = kNumTxMemDesc;
 }
 
 #pragma mark --- rx methods for AppleVTD support ---

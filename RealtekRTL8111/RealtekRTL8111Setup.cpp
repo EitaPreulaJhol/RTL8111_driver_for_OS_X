@@ -500,7 +500,7 @@ bool RTL8111::setupStatResources()
     }
     statData = (RtlStatData *)statBufDesc->getBytesNoCopy();
     
-    statDescDmaCmd = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 0, IODMACommand::kMapped, 0, 1);
+    statDescDmaCmd = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 0, IODMACommand::kMapped, 0, 1, mapper, NULL);
     
     if (!statDescDmaCmd) {
         IOLog("Couldn't alloc statDescDmaCmd.\n");
@@ -619,7 +619,6 @@ void RTL8111::freeStatResources()
 
 void RTL8111::clearDescriptors()
 {
-    IOMemoryDescriptor *md;
     mbuf_t m;
     UInt64 word1;
     UInt32 lastIndex = kTxLastDesc;
@@ -627,18 +626,9 @@ void RTL8111::clearDescriptors()
     
     DebugLog("clearDescriptors() ===>\n");
     
-    if (useAppleVTD && txMapInfo) {
-        for (i = 0; i < kNumTxMemDesc; i++) {
-            md = txMapInfo->txMemIO[i];
-            
-            if (md && (md->getTag() == kIOMemoryActive)) {
-                md->complete();
-                md->setTag(kIOMemoryInactive);
-            }
-        }
-        txMapInfo->txNextMem2Use = txMapInfo->txNextMem2Free = 0;
-        txMapInfo->txNumFreeMem = kNumTxMemDesc;
-    }
+    if (useAppleVTD && txMapInfo)
+        txResetMap();
+
     for (i = 0; i < kNumTxDesc; i++) {
         txDescArray[i].cmd.opts1 = OSSwapHostToLittleInt32((i != lastIndex) ? 0 : RingEnd);
         m = txMbufArray[i];

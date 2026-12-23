@@ -72,6 +72,8 @@ AppleVTD needs a board with working VT-d support and a suitable DMAR table. This
 
 ## Diagnostics
 
+> **Note:** The diagnostics are temporary. Once the driver's stability has been tested more thoroughly, I will remove the added debugging code to improve performance.
+
 The driver checks for invalid DMA accesses once per second and publishes its findings in the IORegistry:
 
 ```sh

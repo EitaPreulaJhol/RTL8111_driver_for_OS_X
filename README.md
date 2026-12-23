@@ -36,7 +36,8 @@ These changes have been tested with a RTL8168H under macOS 26 only. Feedback abo
 - Checksum offload for TCP and UDP over IPv4 and IPv6.
 - TCP segmentation offload (TSO) over IPv4 and IPv6.
 - Jumbo frames on the RTL8111E-VL and newer.
-- Energy Efficient Ethernet (EEE) and Wake on LAN.
+- Energy Efficient Ethernet (EEE).
+- Wake on LAN (**untested** in this fork).
 - AppleVTD support under macOS 26.
 
 ## Installation
@@ -94,7 +95,7 @@ All values are lost on reboot, so collect them before you restart. Please includ
 - **Conflicts with the firmware:** disable network boot and the UEFI network stack in your BIOS setup.
 - **Boot flags:** avoid `npci=0x2000` and `npci=0x3000`.
 - **Kernel panics after a macOS update:** the driver uses Apple's private network driver interface, so an update may break it. Boot from your backup without the kext and check for a new version.
-- **Wake on LAN:** it doesn't work on every machine, and macOS doesn't support waking up from S5.
+- **Wake on LAN:** untested in this fork. According to the original project it doesn't work on every machine, and macOS doesn't support waking up from S5.
 
 ## Building
 

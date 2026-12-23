@@ -1641,6 +1641,9 @@ void RTL8111::setLinkUp()
     /* Enable receiver and transmitter. */
     WriteReg8(ChipCmd, CmdTxEnb | CmdRxEnb);
 
+    /* Must be set before connections get established. */
+    setTsoLimit();
+
     linkUp = true;
     setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, mediumTable[mediumIndex], mediumSpeed, NULL);
 
@@ -1667,6 +1670,36 @@ void RTL8111::setLinkUp()
     netif->startOutputThread();
 
     IOLog("Link up on en%u, %s, %s, %s%s\n", netif->getUnitNumber(), speedName, duplexName, flowName, eeeName);
+}
+
+/*
+ * Limit the size of TSO packets to the values used by Realtek's vendor driver as
+ * the network stack's default is 65535. The stack's limit doesn't include the
+ * ethernet header.
+ */
+void RTL8111::setTsoLimit()
+{
+    char info[96];
+    ifnet_t ifnet = netif->getIfnet();
+    UInt32 limit = (revisionC ? LSO_64K : LSO_32K) - ETH_HLEN;
+    u_int32_t v4 = 0, v6 = 0;
+    errno_t err4 = 0, err6 = 0;
+
+    if (!ifnet)
+        return;
+
+    /* This fails when TSO has been disabled because of the MTU, which is harmless. */
+    if (enableTSO4)
+        err4 = ifnet_set_tso_mtu(ifnet, AF_INET, limit);
+
+    if (enableTSO6 && revisionC)
+        err6 = ifnet_set_tso_mtu(ifnet, AF_INET6, limit);
+
+    ifnet_get_tso_mtu(ifnet, AF_INET, &v4);
+    ifnet_get_tso_mtu(ifnet, AF_INET6, &v6);
+
+    snprintf(info, sizeof(info), "limit=%u v4=%u v6=%u err4=%d err6=%d", (unsigned int)limit, v4, v6, err4, err6);
+    setProperty("TsoLimit", info);
 }
 
 void RTL8111::setLinkDown()

@@ -432,6 +432,7 @@ private:
     void checkLinkStatus();
     void updateStatitics();
     void setLinkUp();
+    void setTsoLimit();
     void setLinkDown();
     bool checkForDeadlock();
 

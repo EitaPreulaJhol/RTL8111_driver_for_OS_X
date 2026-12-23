@@ -10,7 +10,7 @@ It is an independent project: it isn't affiliated with or endorsed by the origin
 
 With AppleVTD enabled, a RTL8168H lost its connection at random, mostly under load. The link went down for a few seconds and came back after the driver had reset the chip.
 
-The diagnostics added in this fork showed the same pattern in every failure for which the receive ring was recorded:
+Diagnostics which were part of version 3.0.5 showed the same pattern in every failure for which the receive ring was recorded:
 
 - The chip reported a *received master abort*, i.e. it had tried to read from an invalid address.
 - The receiver had stopped at the very last descriptor of its ring.
@@ -25,7 +25,6 @@ The fix is to keep an additional, zeroed page mapped behind each ring.
 - **Guard pages** behind the receive and transmit rings. This is the fix for the connection drops.
 - **Transmit path with AppleVTD:** fixed a race between queueing and completing packets, handle a shortage of mapping resources, delay unmapping of completed packets and always use the mapper assigned to the device.
 - **TSO size limit** of 64000 bytes (32000 bytes for the oldest chips), the same values as in Realtek's Linux driver. This is a precaution and unrelated to the drops.
-- **DMA diagnostics** in the IORegistry, see below.
 
 These changes have been tested with a RTL8168H under macOS 26 only. Feedback about other chips is welcome.
 
@@ -70,26 +69,15 @@ The options are located in the kext's `Info.plist` under `IOKitPersonalities` > 
 
 AppleVTD needs a board with working VT-d support and a suitable DMAR table. This fork fixes a problem of the driver and can't make up for faulty firmware. If you get kernel panics, sudden reboots or no connection at all, check your DMAR table for reserved memory regions first or turn AppleVTD off.
 
-## Diagnostics
+## Reporting problems
 
-> **Note:** The diagnostics are temporary. Once the driver's stability has been tested more thoroughly, I will remove the added debugging code to improve performance.
-
-The driver checks for invalid DMA accesses once per second and publishes its findings in the IORegistry:
+When the transmitter stalls, the driver resets the chip and writes a message to the kernel log. Collect it before you restart:
 
 ```sh
-ioreg -r -c RTL8111 -d 1 -l -w0 | grep -E 'DriverVersion|RingGuard|TsoLimit|DmaCounters|Last|Diag'
+sudo dmesg | grep -iE 'Tx stalled|vtd\['
 ```
 
-| Property | Meaning |
-|---|---|
-| `RingGuard` | Addresses of the rings and of the pages behind them. `/1` means that the page is mapped. |
-| `TsoLimit` | The TSO limits accepted by macOS |
-| `DmaCounters` | Packet and error counters. `dmaFaults` and `events` should be 0. |
-| `LastDmaFault` | State of the transmitter when an invalid access was detected |
-| `LastTxStall` | State of the transmitter when it stalled |
-| `DiagNN-*` | Rings, registers and recent packets for the first 8 events |
-
-All values are lost on reboot, so collect them before you restart. Please include this output, your chip and your macOS version when you open an issue.
+Please include this output, your chip, your macOS version and the driver version when you open an issue. Version 3.0.5 has detailed DMA diagnostics and is still available in the commit history.
 
 ## Troubleshooting
 
@@ -111,9 +99,14 @@ Then open `RealtekRTL8111.xcodeproj` with a recent version of Xcode and build th
 
 ## Changelog
 
+### 3.0.6 (2026-12-23)
+
+- Removed the DMA diagnostics of version 3.0.5. All fixes are unchanged.
+- Added the PCI status to the message about a stalled transmitter.
+
 ### 3.0.5 (2026-12-23)
 
-- First version of this fork with the changes listed above.
+- First version of this fork with the changes listed above and DMA diagnostics in the IORegistry.
 
 For earlier versions, see the [original project](https://github.com/Mieze/RTL8111_driver_for_OS_X#readme).
 

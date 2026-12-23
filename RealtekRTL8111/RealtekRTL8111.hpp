@@ -146,14 +146,6 @@ typedef struct RtlStatData {
  */
 #define kTxUnmapDelay       32
 
-/* DMA diagnostics */
-#define kDiagBufSize        2048
-#define kDiagMaxEvents      8       /* Number of events to keep in the registry. */
-#define kDiagNumUnmapped    32      /* Must be a power of 2. */
-#define kDiagNumTso         32      /* Must be a power of 2. */
-#define kDiagPciErrMask     0xf900
-#define kDiagPublishTicks   10
-
 #define kTxMapMemSize       sizeof(struct rtlTxMapInfo)
 
 /* Numbers of IOMemoryDescriptors and batch size for rx */
@@ -246,50 +238,11 @@ enum
     kIOMemoryActive = 1
 };
 
-typedef struct rtlDiagUnmap {
-    UInt64 addr;
-    UInt32 pages;
-    UInt32 time;            /* Uptime in ms. */
-} rtlDiagUnmap;
-
-typedef struct rtlDiagTso {
-    UInt32 time;            /* Uptime in ms. */
-    UInt32 length;          /* Frame length including the ethernet header. */
-    UInt16 index;           /* First descriptor. */
-    UInt16 segs;
-    UInt16 mss;
-    UInt16 version;         /* 4 or 6 */
-} rtlDiagTso;
-
-typedef struct rtlDiagInfo {
-    UInt32 events;          /* Number of events recorded. */
-    UInt32 dmaFaults;       /* Number of times PCI error bits have been found set. */
-    UInt32 ticks;
-    UInt16 initialStatus;   /* PCI status before the NIC was enabled for the first time. */
-    bool initialValid;
-    UInt32 txPackets;
-    UInt32 txTsoPackets;
-    UInt32 txMaxSegs;
-    UInt32 txDropped;       /* No segments, packet dropped. */
-    UInt32 txMapFailed;
-    UInt32 txMapNoAddr;     /* prepare() succeeded but there was no bus address. */
-    UInt32 rxMapFailed;
-    UInt32 rxMapNoAddr;
-    UInt32 unmapNext;
-    rtlDiagUnmap unmapped[kDiagNumUnmapped];
-    UInt32 tsoNext;
-    UInt32 tsoMaxLen;       /* Largest TSO frame. */
-    UInt32 tsoOver;         /* TSO frames larger than LSO_64K, the vendor driver's limit. */
-    UInt32 tsoSmall;        /* TSO frames which fit into a single packet. */
-    rtlDiagTso tso[kDiagNumTso];
-} rtlDiagInfo;
-
 typedef struct rtlTxMapInfo {
     UInt16 txNextMem2Use;
     UInt16 txNextMem2Free;
     SInt16 txNumFreeMem;
     UInt16 txNumDone;       /* Completed packets waiting to be unmapped. */
-    UInt32 txNumMapFull;    /* Number of times we ran out of tx memory descriptors. */
     IOMemoryDescriptor *txMemIO[kNumTxMemDesc];
     mbuf_t txMemMbuf[kNumTxMemDesc];
     IOAddressRange txMemRange[kNumTxRanges];
@@ -405,14 +358,6 @@ private:
     void txDeferUnmap(mbuf_t m);
     void txFlushUnmap();
     void txResetMap();
-    void publishTxStallInfo(const char *key);
-    void clearPciErrors();
-    bool diagIsMapped(UInt64 addr);
-    void diagPublish(const char *key, const char *suffix, const char *text);
-    void diagRecordEvent(const char *key);
-    void diagPublishCounters();
-    void diagCheckPciStatus();
-    void diagRecordTso(mbuf_t m, UInt32 index, UInt32 numSegs, UInt32 mssValue, bool ipv6);
 
     void interruptOccurredPoll(OSObject *client, IOInterruptEventSource *src, int count);
     void interruptOccurredVTD(OSObject *client, IOInterruptEventSource *src, int count);
@@ -577,8 +522,6 @@ private:
     bool enableCSO6;
     bool disableASPM;
     bool useAppleVTD;
-
-    rtlDiagInfo diag;
 
     UInt8 pciPMCtrlOffset;
 };

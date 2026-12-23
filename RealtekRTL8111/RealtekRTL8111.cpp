@@ -376,12 +376,6 @@ IOReturn RTL8111::enable(IONetworkInterface *netif)
         goto done;
     }
     pciDevice->open(this);
-
-    if (!diag.initialValid) {
-        diag.initialStatus = pciDevice->configRead16(kIOPCIConfigStatus);
-        diag.initialValid = true;
-    }
-    clearPciErrors();
     
     selectedMedium = getSelectedMedium();
     
@@ -511,18 +505,9 @@ IOReturn RTL8111::outputStart(IONetworkInterface *interface, IOOptionBits option
          */
         if (!numSegs) {
             DebugLog("getPhysicalSegmentsWithCoalesce() failed. Dropping packet.\n");
-            diag.txDropped++;
             mbuf_freem_list(m);
             continue;
         }
-        diag.txPackets++;
-        
-        if (tsoFlags & (MBUF_TSO_IPV4 | MBUF_TSO_IPV6))
-            diagRecordTso(m, txNextDescIndex, numSegs, mssValue, !(tsoFlags & MBUF_TSO_IPV4));
-        
-        if (numSegs > diag.txMaxSegs)
-            diag.txMaxSegs = numSegs;
-
         index = txNextDescIndex;
         txNextDescIndex = (txNextDescIndex + numSegs) & kTxDescMask;
         firstDesc = &txDescArray[index];
@@ -1068,8 +1053,6 @@ void RTL8111::pciErrorInterrupt()
     pciDevice->configWrite16(kIOPCIConfigCommand, cmdReg);
     pciDevice->configWrite16(kIOPCIConfigStatus, statusReg);
     
-    publishTxStallInfo("LastPciError");
-
     /* Reset the NIC in order to resume operation. */
     restartRTL8111();
 }
@@ -1403,6 +1386,7 @@ done:
 
 bool RTL8111::checkForDeadlock()
 {
+    UInt16 pciStatus;
     bool deadlock = false;
     
     if ((txDescDoneCount == txDescDoneLast) && (txNumFreeDesc < kNumTxDesc)) {        
@@ -1423,8 +1407,10 @@ bool RTL8111::checkForDeadlock()
                 IOLog("desc[%u]: opts1=0x%x, opts2=0x%x, addr=0x%llx.\n", index, txDescArray[index].cmd.opts1, txDescArray[index].cmd.opts2, txDescArray[index].cmd.addr);
             }
 #endif
-            IOLog("Tx stalled? Resetting chipset. ISR=0x%x, IMR=0x%x.\n", ReadReg16(IntrStatus), ReadReg16(IntrMask));
-            publishTxStallInfo("LastTxStall");
+            /* The PCI status tells us if an invalid DMA access was the reason. Its error bits are RW1C. */
+            pciStatus = pciDevice->configRead16(kIOPCIConfigStatus);
+            IOLog("Tx stalled? Resetting chipset. ISR=0x%x, IMR=0x%x, PCI status=0x%x.\n", ReadReg16(IntrStatus), ReadReg16(IntrMask), pciStatus);
+            pciDevice->configWrite16(kIOPCIConfigStatus, pciStatus);
             etherStats->dot3TxExtraEntry.resets++;
             restartRTL8111();
             deadlock = true;
@@ -1679,27 +1665,18 @@ void RTL8111::setLinkUp()
  */
 void RTL8111::setTsoLimit()
 {
-    char info[96];
     ifnet_t ifnet = netif->getIfnet();
     UInt32 limit = (revisionC ? LSO_64K : LSO_32K) - ETH_HLEN;
-    u_int32_t v4 = 0, v6 = 0;
-    errno_t err4 = 0, err6 = 0;
 
     if (!ifnet)
         return;
 
     /* This fails when TSO has been disabled because of the MTU, which is harmless. */
     if (enableTSO4)
-        err4 = ifnet_set_tso_mtu(ifnet, AF_INET, limit);
+        ifnet_set_tso_mtu(ifnet, AF_INET, limit);
 
     if (enableTSO6 && revisionC)
-        err6 = ifnet_set_tso_mtu(ifnet, AF_INET6, limit);
-
-    ifnet_get_tso_mtu(ifnet, AF_INET, &v4);
-    ifnet_get_tso_mtu(ifnet, AF_INET6, &v6);
-
-    snprintf(info, sizeof(info), "limit=%u v4=%u v6=%u err4=%d err6=%d", (unsigned int)limit, v4, v6, err4, err6);
-    setProperty("TsoLimit", info);
+        ifnet_set_tso_mtu(ifnet, AF_INET6, limit);
 }
 
 void RTL8111::setLinkDown()
@@ -1782,9 +1759,6 @@ void RTL8111::timerActionRTL8111C(IOTimerEventSource *timer)
         DebugLog("Timer fired while link down.\n");
         goto done;
     }
-    /* Look for invalid DMA accesses before the watchdog resets the NIC. */
-    diagCheckPciStatus();
-
     /* Check for tx deadlock. */
     if (checkForDeadlock())
         goto done;

@@ -70,6 +70,11 @@ Thank you for your support! Your contribution helps me to continue development.
 
 **Changelog**
 
+- Version 3.0.5 (2026-12-23), fork by EitaPreulaJhol
+    - AppleVTD: keep a zeroed page mapped after the descriptor rings. The NIC seems to read beyond the end of the rx ring, which stalled its DMA engine and caused random connection drops.
+    - AppleVTD: fixed a race between outputStart() and txInterrupt(), handle a lack of free memory descriptors, delay unmapping of completed tx packets and always pass the device's mapper.
+    - Added DMA diagnostics to the driver's IORegistry entry (RingGuard, DmaCounters, LastDmaFault, LastTxStall and DiagNN-*).
+
 - Version 2.5.0d2 (2025-02-05)
     - Added support for AppleVTD and restructured resource allocation.
     - Cleaned up source code.

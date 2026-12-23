@@ -5,6 +5,8 @@
 //  Created by Laura Müller on 06.08.19.
 //  Copyright © 2019-2025 Laura Müller. All rights reserved.
 //
+//  Modified in December 2026 by EitaPreulaJhol, see changelog in README.md.
+//
 
 #include "RealtekRTL8111.hpp"
 

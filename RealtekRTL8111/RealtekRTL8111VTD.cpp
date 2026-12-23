@@ -5,6 +5,8 @@
 //  Created by Laura Müller on 26.11.25.
 //  Copyright © 2025 Laura Müller. All rights reserved.
 //
+//  Modified in December 2026 by EitaPreulaJhol, see changelog in README.md.
+//
 
 #include "RealtekRTL8111.hpp"
 
@@ -195,6 +197,236 @@ done:
 }
 
 
+#pragma mark --- DMA diagnostics ---
+
+/* Uptime in ms. */
+static UInt32 diagUptime()
+{
+    UInt64 now, ns;
+
+    clock_get_uptime(&now);
+    absolutetime_to_nanoseconds(now, &ns);
+
+    return (UInt32)(ns / 1000000);
+}
+
+/* Append to a buffer of kDiagBufSize. Text which doesn't fit is truncated. */
+static void diagAppend(char *buf, UInt32 *pos, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+
+    if (*pos >= kDiagBufSize - 1)
+        return;
+
+    va_start(ap, fmt);
+    n = vsnprintf(buf + *pos, kDiagBufSize - *pos, fmt, ap);
+    va_end(ap);
+
+    if (n > 0)
+        *pos = min(*pos + (UInt32)n, (UInt32)(kDiagBufSize - 1));
+}
+
+/*
+ * AppleVTD returns the address unchanged when there is no mapping for it.
+ */
+bool RTL8111::diagIsMapped(UInt64 addr)
+{
+    if (!addr)
+        return false;
+    
+    return mapper ? (mapper->mapToPhysicalAddress(addr) != addr) : true;
+}
+
+void RTL8111::diagPublish(const char *key, const char *suffix, const char *text)
+{
+    char name[64];
+
+    snprintf(name, sizeof(name), "Diag%02u-%s-%s", (unsigned int)diag.events, key, suffix);
+    setProperty(name, text);
+}
+
+/*
+ * Save rings, NIC registers and recently unmapped addresses in the registry.
+ * Called on the workloop before the NIC is reset. The first kDiagMaxEvents
+ * events are kept.
+ */
+void RTL8111::diagRecordEvent(const char *key)
+{
+    char *buf;
+    UInt64 addr;
+    UInt32 pos, i, index, opts1, first;
+    UInt32 pending = kNumTxDesc - txNumFreeDesc;
+    UInt32 own = 0, noAddr = 0, unmapped = 0;
+    UInt32 now = diagUptime();
+    
+    if (diag.events >= kDiagMaxEvents)
+        return;
+    
+    buf = (char *)IOMallocZero(kDiagBufSize);
+    
+    if (!buf)
+        return;
+
+    diag.events++;
+
+    /* General state and NIC registers. */
+    pos = 0;
+    diagAppend(buf, &pos, "uptimeMs=%u initialPciStatus=0x%x dmaFaults=%u polling=%d tso4=%d tso6=%d ", (unsigned int)now, diag.initialStatus, (unsigned int)diag.dmaFaults, polling, enableTSO4, enableTSO6);
+    diagAppend(buf, &pos, "ChipCmd=0x%x TxPoll=0x%x TxConfig=0x%x RxConfig=0x%x IMR=0x%x ", ReadReg8(ChipCmd), ReadReg8(TxPoll), (unsigned int)ReadReg32(TxConfig), (unsigned int)ReadReg32(RxConfig), ReadReg16(IntrMask));
+    diagAppend(buf, &pos, "txRingReg=0x%x%08x txRing=0x%llx/%d rxRingReg=0x%x%08x rxRing=0x%llx/%d ",
+               (unsigned int)ReadReg32(TxDescStartAddrHigh), (unsigned int)ReadReg32(TxDescStartAddrLow), (unsigned long long)txPhyAddr, diagIsMapped(txPhyAddr),
+               (unsigned int)ReadReg32(RxDescAddrHigh), (unsigned int)ReadReg32(RxDescAddrLow), (unsigned long long)rxPhyAddr, diagIsMapped(rxPhyAddr));
+    diagAppend(buf, &pos, "afterTxRing=0x%llx/%d afterRxRing=0x%llx/%d ", (unsigned long long)(txPhyAddr + kTxDescSize), diagIsMapped(txPhyAddr + kTxDescSize), (unsigned long long)(rxPhyAddr + kRxDescSize), diagIsMapped(rxPhyAddr + kRxDescSize));
+    diagAppend(buf, &pos, "stat=0x%llx/%d statBusy=%d", (unsigned long long)statPhyAddr, diagIsMapped(statPhyAddr), (ReadReg32(CounterAddrLow) & CounterDump) ? 1 : 0);
+    diagPublish(key, "Regs", buf);
+
+    /* Check all pending tx descriptors and dump those around the dirty index. */
+    pos = 0;
+    first = 0xffff;
+    
+    for (i = 0; i < pending; i++) {
+        index = (txDirtyDescIndex + i) & kTxDescMask;
+        addr = OSSwapLittleToHostInt64(txDescArray[index].cmd.addr);
+        
+        if (OSSwapLittleToHostInt32(txDescArray[index].cmd.opts1) & DescOwn)
+            own++;
+        
+        if (!addr)
+            noAddr++;
+        
+        if (!diagIsMapped(addr)) {
+            if (!unmapped++)
+                first = index;
+        }
+    }
+    diagAppend(buf, &pos, "pending=%u own=%u noAddr=%u UNMAPPED=%u first=%u | idx:opts1/opts2/addr/mapped", (unsigned int)pending, (unsigned int)own, (unsigned int)noAddr, (unsigned int)unmapped, (unsigned int)first);
+    
+    for (i = 0; i < 24; i++) {
+        index = (txDirtyDescIndex - 6 + i) & kTxDescMask;
+        addr = OSSwapLittleToHostInt64(txDescArray[index].cmd.addr);
+        opts1 = OSSwapLittleToHostInt32(txDescArray[index].cmd.opts1);
+        diagAppend(buf, &pos, " %u:%x/%x/%llx/%d", (unsigned int)index, (unsigned int)opts1, (unsigned int)OSSwapLittleToHostInt32(txDescArray[index].cmd.opts2), (unsigned long long)addr, diagIsMapped(addr));
+    }
+    diagPublish(key, "TxRing", buf);
+
+    /* Check all rx descriptors owned by the NIC. */
+    pos = 0;
+    own = noAddr = unmapped = 0;
+    first = 0xffff;
+    
+    for (i = 0; i < kNumRxDesc; i++) {
+        if (!(OSSwapLittleToHostInt32(rxDescArray[i].cmd.opts1) & DescOwn))
+            continue;
+        
+        addr = OSSwapLittleToHostInt64(rxDescArray[i].cmd.addr);
+        own++;
+        
+        if (!addr)
+            noAddr++;
+        
+        if (!diagIsMapped(addr)) {
+            if (!unmapped++)
+                first = i;
+        }
+    }
+    diagAppend(buf, &pos, "own=%u noAddr=%u UNMAPPED=%u first=%u next=%u mapNext=%u | idx:opts1/addr/mapped", (unsigned int)own, (unsigned int)noAddr, (unsigned int)unmapped, (unsigned int)first, rxNextDescIndex, rxMapNextIndex);
+    
+    for (i = 0; i < 12; i++) {
+        index = (rxNextDescIndex - 4 + i) & kRxDescMask;
+        addr = OSSwapLittleToHostInt64(rxDescArray[index].cmd.addr);
+        diagAppend(buf, &pos, " %u:%x/%llx/%d", (unsigned int)index, (unsigned int)OSSwapLittleToHostInt32(rxDescArray[index].cmd.opts1), (unsigned long long)addr, diagIsMapped(addr));
+    }
+    diagPublish(key, "RxRing", buf);
+    
+    /* Tx addresses which have been unmapped recently, latest first. */
+    pos = 0;
+    diagAppend(buf, &pos, "addr+pages@msAgo");
+    
+    for (i = 1; (i <= kDiagNumUnmapped) && (i <= diag.unmapNext); i++) {
+        rtlDiagUnmap *um = &diag.unmapped[(diag.unmapNext - i) & (kDiagNumUnmapped - 1)];
+        
+        diagAppend(buf, &pos, " %llx+%u@%u", (unsigned long long)um->addr, (unsigned int)um->pages, (unsigned int)(now - um->time));
+    }
+    diagPublish(key, "Unmapped", buf);
+
+    /* The last TSO packets, latest first. */
+    pos = 0;
+    diagAppend(buf, &pos, "idx:segs/length/mss/version@msAgo");
+
+    for (i = 1; (i <= kDiagNumTso) && (i <= diag.tsoNext); i++) {
+        rtlDiagTso *rec = &diag.tso[(diag.tsoNext - i) & (kDiagNumTso - 1)];
+
+        diagAppend(buf, &pos, " %u:%u/%u/%u/v%u@%u", rec->index, rec->segs, (unsigned int)rec->length, rec->mss, rec->version, (unsigned int)(now - rec->time));
+    }
+    diagPublish(key, "Tso", buf);
+    
+    IOFree(buf, kDiagBufSize);
+    diagPublishCounters();
+}
+
+/*
+ * Called by outputStart() for every TSO packet. The records are only read by the
+ * workloop after the transmitter has stalled, so that no lock is needed.
+ */
+void RTL8111::diagRecordTso(mbuf_t m, UInt32 index, UInt32 numSegs, UInt32 mssValue, bool ipv6)
+{
+    rtlDiagTso *rec = &diag.tso[diag.tsoNext++ & (kDiagNumTso - 1)];
+    UInt32 length = (UInt32)mbuf_pkthdr_len(m);
+
+    rec->time = diagUptime();
+    rec->length = length;
+    rec->index = (UInt16)index;
+    rec->segs = (UInt16)numSegs;
+    rec->mss = (UInt16)mssValue;
+    rec->version = ipv6 ? 6 : 4;
+
+    diag.txTsoPackets++;
+
+    if (length > diag.tsoMaxLen)
+        diag.tsoMaxLen = length;
+
+    if (length > LSO_64K)
+        diag.tsoOver++;
+
+    if (length <= mssValue + (ipv6 ? kMinL4HdrOffsetV6 : kMinL4HdrOffsetV4) + sizeof(struct tcphdr))
+        diag.tsoSmall++;
+}
+
+void RTL8111::diagPublishCounters()
+{
+    char info[512];
+
+    snprintf(info, sizeof(info), "txRing=0x%llx afterTxRing=0x%llx/%d rxRing=0x%llx afterRxRing=0x%llx/%d",
+             (unsigned long long)txPhyAddr, (unsigned long long)(txPhyAddr + kTxDescSize), diagIsMapped(txPhyAddr + kTxDescSize),
+             (unsigned long long)rxPhyAddr, (unsigned long long)(rxPhyAddr + kRxDescSize), diagIsMapped(rxPhyAddr + kRxDescSize));
+    setProperty("RingGuard", info);
+    
+    snprintf(info, sizeof(info), "uptimeMs=%u initialPciStatus=0x%x dmaFaults=%u events=%u txPackets=%u txTso=%u txMaxSegs=%u txDropped=%u txMapFailed=%u txMapNoAddr=%u txMapFull=%u rxMapFailed=%u rxMapNoAddr=%u tsoMaxLen=%u tsoOver64000=%u tsoSmall=%u",
+             (unsigned int)diagUptime(), diag.initialStatus, (unsigned int)diag.dmaFaults, (unsigned int)diag.events,
+             (unsigned int)diag.txPackets, (unsigned int)diag.txTsoPackets, (unsigned int)diag.txMaxSegs, (unsigned int)diag.txDropped,
+             (unsigned int)diag.txMapFailed, (unsigned int)diag.txMapNoAddr, useAppleVTD ? (unsigned int)txMapInfo->txNumMapFull : 0,
+             (unsigned int)diag.rxMapFailed, (unsigned int)diag.rxMapNoAddr,
+             (unsigned int)diag.tsoMaxLen, (unsigned int)diag.tsoOver, (unsigned int)diag.tsoSmall);
+    setProperty("DmaCounters", info);
+}
+
+/*
+ * Called once per second. The PCI status register tells us about an invalid DMA
+ * access up to 3 seconds before the watchdog detects that tx has stalled.
+ */
+void RTL8111::diagCheckPciStatus()
+{
+    UInt16 status = pciDevice->configRead16(kIOPCIConfigStatus);
+    
+    if ((status != 0xffff) && (status & kDiagPciErrMask)) {
+        diag.dmaFaults++;
+        publishTxStallInfo("LastDmaFault");
+    }
+    if ((diag.ticks++ % kDiagPublishTicks) == 0)
+        diagPublishCounters();
+}
+
 #pragma mark --- tx methods for AppleVTD support ---
 
 /*
@@ -256,6 +488,7 @@ void RTL8111::publishTxStallInfo(const char *key)
              useAppleVTD ? txMapInfo->txNextMem2Free : 0, useAppleVTD ? txMapInfo->txNumDone : 0,
              useAppleVTD ? (unsigned int)txMapInfo->txNumMapFull : 0);
     setProperty(key, info);
+    diagRecordEvent(key);
     clearPciErrors();
 }
 
@@ -362,7 +595,16 @@ map:
              * Get the physical segments and fill in the vector.
              */
             for (i = 0; i < segIndex; i++) {
-                vector[i].location = md->getPhysicalSegment(offset, NULL) + srcRange[i].address;
+                vector[i].location = md->getPhysicalSegment(offset, NULL);
+                
+                if (!vector[i].location) {
+                    /* Never let the NIC access address 0. */
+                    diag.txMapNoAddr++;
+                    md->complete();
+                    md->setTag(kIOMemoryInactive);
+                    goto error_map;
+                }
+                vector[i].location += srcRange[i].address;
                 vector[i].length = srcRange[i].length;
 
                 //DebugLog("Phy. Segment %u addr: %llx, len: %llu\n", i, vector[i].location, vector[i].length);
@@ -378,6 +620,7 @@ done:
     return segIndex;
 
 error_map:
+    diag.txMapFailed++;
     txMapInfo->txNextMem2Use = saveMem;
     OSAddAtomic16(1, &txMapInfo->txNumFreeMem);
 
@@ -394,6 +637,11 @@ void RTL8111::txUnmapPacket()
     UInt16 index = txMapInfo->txNextMem2Free;
     IOMemoryDescriptor *md = txMapInfo->txMemIO[index];
     mbuf_t m = txMapInfo->txMemMbuf[index];
+    rtlDiagUnmap *um = &diag.unmapped[diag.unmapNext++ & (kDiagNumUnmapped - 1)];
+    
+    um->addr = md->getPhysicalSegment(0, NULL);
+    um->pages = (UInt32)(md->getLength() >> PAGE_SHIFT);
+    um->time = diagUptime();
     
     md->complete();
     md->setTag(kIOMemoryInactive);
@@ -503,10 +751,12 @@ UInt16 RTL8111::rxMapBuffers(UInt16 index, UInt16 count)
 
         if (!result) {
             IOLog("Failed to reinit rx IOMemoryDescriptor.\n");
+            diag.rxMapFailed++;
             goto done;
         }
         if (md->prepare() != kIOReturnSuccess) {
             IOLog("Failed to prepare rx IOMemoryDescriptor.\n");
+            diag.rxMapFailed++;
             goto done;
         }
         /*
@@ -522,6 +772,9 @@ UInt16 RTL8111::rxMapBuffers(UInt16 index, UInt16 count)
             
             pa = md->getPhysicalSegment(offset, NULL);
             rxBufArray[i].phyAddr = pa;
+            
+            if (!pa)
+                diag.rxMapNoAddr++;
             
             rxDescArray[i].buf.addr = OSSwapHostToLittleInt64(pa);
             rxDescArray[i].buf.blen = OSSwapHostToLittleInt64(length);

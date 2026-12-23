@@ -3,6 +3,8 @@
  * Copyright (c) 2013-2025 Laura Müller <laura-mueller@uni-duesseldorf.de>
  * All rights reserved.
  *
+ * Modified in December 2026 by EitaPreulaJhol, see changelog in README.md.
+ *
  * This program is free software; you can redistribute it and/or modify it
  * under the terms of the GNU General Public License as published by the Free
  * Software Foundation; either version 2 of the License, or (at your option)
@@ -374,6 +376,11 @@ IOReturn RTL8111::enable(IONetworkInterface *netif)
         goto done;
     }
     pciDevice->open(this);
+
+    if (!diag.initialValid) {
+        diag.initialStatus = pciDevice->configRead16(kIOPCIConfigStatus);
+        diag.initialValid = true;
+    }
     clearPciErrors();
     
     selectedMedium = getSelectedMedium();
@@ -504,9 +511,18 @@ IOReturn RTL8111::outputStart(IONetworkInterface *interface, IOOptionBits option
          */
         if (!numSegs) {
             DebugLog("getPhysicalSegmentsWithCoalesce() failed. Dropping packet.\n");
+            diag.txDropped++;
             mbuf_freem_list(m);
             continue;
         }
+        diag.txPackets++;
+        
+        if (tsoFlags & (MBUF_TSO_IPV4 | MBUF_TSO_IPV6))
+            diagRecordTso(m, txNextDescIndex, numSegs, mssValue, !(tsoFlags & MBUF_TSO_IPV4));
+        
+        if (numSegs > diag.txMaxSegs)
+            diag.txMaxSegs = numSegs;
+
         index = txNextDescIndex;
         txNextDescIndex = (txNextDescIndex + numSegs) & kTxDescMask;
         firstDesc = &txDescArray[index];
@@ -1733,6 +1749,9 @@ void RTL8111::timerActionRTL8111C(IOTimerEventSource *timer)
         DebugLog("Timer fired while link down.\n");
         goto done;
     }
+    /* Look for invalid DMA accesses before the watchdog resets the NIC. */
+    diagCheckPciStatus();
+
     /* Check for tx deadlock. */
     if (checkForDeadlock())
         goto done;
